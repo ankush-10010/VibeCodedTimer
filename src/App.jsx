@@ -1,7 +1,17 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { TAGS } from './logic/tags';
 import { useTimer } from './hooks/useTimer';
 import { getLogicalDateStr } from './logic/Timer';
+import { getStorageMode, setStorageMode, subscribeStorageMode } from './logic/Storage';
+import {
+  getLocalStatByDate,
+  upsertLocalStat,
+  seedFromLegacyTimerState,
+  getAllLocalStats,
+  exportLocalStatsJson,
+  importLocalStatsJson
+} from './logic/localStatsDb';
+import { upsertCloudStatsCache } from './logic/cloudStatsCache';
 import TodoWidget from './components/TodoWidget';
 import NotesWidget from './components/NotesWidget';
 import SpotifyWidget from './components/SpotifyWidget';
@@ -14,14 +24,172 @@ import VinylRecord from './components/ImmersiveVinylTheme';
 import StatsPage from './pages/StatsPage';
 import './index.css';
 
-// Clerk & Convex
-import { useUser, SignInButton, UserButton } from '@clerk/clerk-react';
-import { useMutation, useQuery } from 'convex/react';
+// Auth & Convex
+import { useAppUser } from './logic/authContext';
+import AuthButton from './components/AuthButton';
+import { useConvex, useMutation } from 'convex/react';
 import { api } from '../convex/_generated/api';
 import { Routes, Route, Navigate, NavLink, useNavigate, useLocation } from 'react-router-dom';
 
+function areStatsEqual(a, b) {
+  if (!a || !b) return false;
+  if (a.date !== b.date || a.totalMs !== b.totalMs) return false;
+  const aLaps = a.laps || [];
+  const bLaps = b.laps || [];
+  if (aLaps.length !== bLaps.length) return false;
+  for (let i = 0; i < aLaps.length; i += 1) {
+    if (aLaps[i] !== bLaps[i]) return false;
+  }
+  const aTags = a.tags || {};
+  const bTags = b.tags || {};
+  const aKeys = Object.keys(aTags);
+  const bKeys = Object.keys(bTags);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(bTags, key) || aTags[key] !== bTags[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function mergeStatPayloads(base, incoming) {
+  if (!incoming) return base;
+  if (!base) {
+    return {
+      date: incoming.date,
+      totalMs: incoming.totalMs || 0,
+      laps: Array.isArray(incoming.laps) ? [...incoming.laps] : [],
+      tags: incoming.tags && typeof incoming.tags === 'object' ? { ...incoming.tags } : {}
+    };
+  }
+  const mergedTags = { ...(base.tags || {}) };
+  if (incoming.tags && typeof incoming.tags === 'object') {
+    for (const [tag, duration] of Object.entries(incoming.tags)) {
+      if ((mergedTags[tag] || 0) < duration) {
+        mergedTags[tag] = duration;
+      }
+    }
+  }
+  const baseLaps = Array.isArray(base.laps) ? base.laps : [];
+  const incomingLaps = Array.isArray(incoming.laps) ? incoming.laps : [];
+  const mergedLaps = incomingLaps.length > baseLaps.length ? [...incomingLaps] : [...baseLaps];
+  return {
+    date: base.date || incoming.date,
+    totalMs: Math.max(base.totalMs || 0, incoming.totalMs || 0),
+    laps: mergedLaps,
+    tags: mergedTags
+  };
+}
+
+const CLOUD_QUERY_TIMEOUT_MS = 5000;
+const CLOUD_MUTATION_TIMEOUT_MS = 8000;
+
+function withTimeout(promise, timeoutMs, label) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  });
+}
+
+function queryConvexOnceWithTimeout(
+  convexClient,
+  queryRef,
+  args,
+  { timeoutMs = CLOUD_QUERY_TIMEOUT_MS, signal } = {}
+) {
+  const watch = convexClient.watchQuery(queryRef, args);
+  try {
+    const existingResult = watch.localQueryResult();
+    if (existingResult !== undefined) {
+      return Promise.resolve(existingResult);
+    }
+  } catch (err) {
+    return Promise.reject(err);
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let unsubscribe = null;
+    let timerId = null;
+    let abortHandler = null;
+
+    const cleanup = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (signal && abortHandler) {
+        signal.removeEventListener('abort', abortHandler);
+        abortHandler = null;
+      }
+      if (typeof unsubscribe === 'function') {
+        const unsub = unsubscribe;
+        unsubscribe = null;
+        try {
+          unsub();
+        } catch {
+          // Ignore unsubscribe errors if client already closed
+        }
+      }
+    };
+
+    const settle = (fn) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+
+    abortHandler = () => {
+      settle(() => reject(new DOMException('Aborted', 'AbortError')));
+    };
+
+    if (signal?.aborted) {
+      abortHandler();
+      return;
+    }
+    if (signal) {
+      signal.addEventListener('abort', abortHandler, { once: true });
+    }
+
+    timerId = setTimeout(() => {
+      settle(() => reject(new Error(`Convex query timed out after ${timeoutMs}ms`)));
+    }, timeoutMs);
+
+    const unsub = watch.onUpdate(() => {
+      try {
+        const result = watch.localQueryResult();
+        if (result !== undefined) {
+          settle(() => resolve(result));
+        }
+      } catch (err) {
+        settle(() => reject(err));
+      }
+    });
+
+    if (settled) {
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe errors
+      }
+    } else {
+      unsubscribe = unsub;
+    }
+  });
+}
+
 function App() {
-  const { mode, isRunning, timeRemaining, timeElapsed, dailyTotal, laps, tags, currentTag, start, pause, reset, lap, setMode, setTag, setDuration, formatTime, syncFromDb, showShortcuts, setShowShortcuts, autoChain, setAutoChain, focusMode, setFocusMode, sleepNotice, dismissSleepNotice } = useTimer();
+  const { mode, isRunning, timeRemaining, timeElapsed, dailyTotal, laps, tags, currentTag, currentDate, start, pause, reset, lap, setMode, setTag, setDuration, formatTime, syncFromDb, showShortcuts, setShowShortcuts, autoChain, setAutoChain, focusMode, setFocusMode, sleepNotice, dismissSleepNotice } = useTimer();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date());
 
@@ -155,69 +323,434 @@ function App() {
     return 'Good night';
   };
 
-  // Auth State
-  const { user } = useUser();
+  // Auth & Storage State
+  const { user } = useAppUser();
+  const userId = user?.id || null;
+  const convex = useConvex();
   const syncStats = useMutation(api.stats.syncDailyTotal);
-  const dbStats = useQuery(api.stats.getStats);
 
-  // Sync dailyTotal from Convex down to local state
+  const [storageMode, setStorageModeState] = useState(() => getStorageMode());
+  const [logicalDate, setLogicalDate] = useState(() => getLogicalDateStr());
+  const [backupNotice, setBackupNotice] = useState(null);
+  const importFileInputRef = useRef(null);
+
   useEffect(() => {
-    if (user && dbStats) {
-      const today = getLogicalDateStr();
-      const todayStat = dbStats.find(s => s.date === today);
-      if (todayStat) {
-        syncFromDb(todayStat.totalMs || 0, todayStat.laps || [], todayStat.tags || {});
-      }
+    const unsubscribe = subscribeStorageMode((nextMode) => {
+      setStorageModeState(nextMode);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!backupNotice) return;
+    const timeoutId = setTimeout(() => {
+      setBackupNotice(null);
+    }, 5000);
+    return () => clearTimeout(timeoutId);
+  }, [backupNotice]);
+
+  // Keep latest timer stats & syncFromDb callback in refs so intervals/listeners stay lightweight
+  const latestStats = useRef({ currentDate, dailyTotal, laps, tags });
+  useEffect(() => {
+    latestStats.current = { currentDate, dailyTotal, laps, tags };
+  }, [currentDate, dailyTotal, laps, tags]);
+
+  const syncFromDbRef = useRef(syncFromDb);
+  useEffect(() => {
+    syncFromDbRef.current = syncFromDb;
+  }, [syncFromDb]);
+
+  const lastSyncedCloudRef = useRef(null);
+  const inFlightCloudPayloadRef = useRef(null);
+  const cloudHydratedKeyRef = useRef(null);
+  const activeCloudKeyRef = useRef(null);
+
+  const getCurrentTodayPayload = useCallback(() => {
+    const {
+      currentDate: timerDate,
+      dailyTotal: currentTotal,
+      laps: currentLaps,
+      tags: currentTags
+    } = latestStats.current;
+    if (timerDate && timerDate !== logicalDate) {
+      return null;
     }
-  }, [user, dbStats, syncFromDb]);
+    return {
+      date: logicalDate,
+      totalMs: currentTotal || 0,
+      laps: Array.isArray(currentLaps) ? [...currentLaps] : [],
+      tags: currentTags && typeof currentTags === 'object' ? { ...currentTags } : {}
+    };
+  }, [logicalDate]);
 
-  // Track latest stats for periodic syncing
-  const latestStats = useRef({ dailyTotal, laps, tags });
-  useEffect(() => {
-    latestStats.current = { dailyTotal, laps, tags };
-  }, [dailyTotal, laps, tags]);
+  const flushLocalNow = useCallback(() => {
+    const payload = getCurrentTodayPayload();
+    if (!payload || !(payload.totalMs > 0 || payload.laps.length > 0)) {
+      return Promise.resolve(null);
+    }
+    return upsertLocalStat(payload).catch((err) => {
+      console.warn('[App] Local stat save failed:', err);
+      return null;
+    });
+  }, [getCurrentTodayPayload]);
 
-  // Periodic sync to Convex every 10 seconds while running
-  useEffect(() => {
-    if (!user) return;
-    const intervalId = setInterval(() => {
-      const { dailyTotal: currentTotal, laps: currentLaps, tags: currentTags } = latestStats.current;
-      if (isRunning && currentTotal > 0) {
-        const today = getLogicalDateStr();
+  const flushCloudIfNeeded = useCallback(async () => {
+    if (storageMode !== 'cloud' || !userId) return;
+    const payload = getCurrentTodayPayload();
+    if (!payload || !(payload.totalMs > 0 || payload.laps.length > 0)) return;
+
+    const hydrationKey = `${userId}:${payload.date}`;
+    if (cloudHydratedKeyRef.current !== hydrationKey) return;
+    if (areStatsEqual(lastSyncedCloudRef.current, payload)) return;
+    if (areStatsEqual(inFlightCloudPayloadRef.current, payload)) return;
+
+    inFlightCloudPayloadRef.current = payload;
+    try {
+      await withTimeout(
         syncStats({
-          date: today,
-          totalMs: currentTotal,
-          laps: currentLaps,
-          tags: currentTags
-        }).catch(err => console.error("Periodic sync failed:", err));
+          date: payload.date,
+          totalMs: payload.totalMs,
+          laps: payload.laps,
+          tags: payload.tags
+        }),
+        CLOUD_MUTATION_TIMEOUT_MS,
+        'syncDailyTotal'
+      );
+      if (activeCloudKeyRef.current === hydrationKey) {
+        lastSyncedCloudRef.current = {
+          date: payload.date,
+          totalMs: payload.totalMs,
+          laps: [...payload.laps],
+          tags: { ...payload.tags }
+        };
+        upsertCloudStatsCache(userId, payload, { overwriteExisting: true });
       }
-    }, 10000);
-    return () => clearInterval(intervalId);
-  }, [user, isRunning, syncStats]);
-
-  // Sync dailyTotal to Convex when timer pauses/stops
-  useEffect(() => {
-    if (user && !isRunning && dailyTotal > 0) {
-      const syncData = async () => {
-        try {
-          const today = getLogicalDateStr(); // YYYY-MM-DD based on 4 AM IST
-          await syncStats({
-            date: today,
-            totalMs: dailyTotal,
-            laps: laps, // Send laps array to Convex
-            tags: tags  // Send tags object to Convex
-          });
-        } catch (err) {
-          console.error("Failed to sync stats to Convex:", err);
-        }
-      };
-      syncData();
+    } catch (err) {
+      console.error('Failed to sync stats to Convex:', err);
+    } finally {
+      if (inFlightCloudPayloadRef.current === payload) {
+        inFlightCloudPayloadRef.current = null;
+      }
     }
-  }, [isRunning, user, dailyTotal, laps]);
+  }, [storageMode, userId, getCurrentTodayPayload, syncStats]);
+
+  // Hydrate today's stats on mount, login, storage mode switch, or 4 AM IST rollover
+  useEffect(() => {
+    let cancelled = false;
+    const today = logicalDate;
+
+    if (storageMode === 'local') {
+      activeCloudKeyRef.current = null;
+      cloudHydratedKeyRef.current = null;
+      lastSyncedCloudRef.current = null;
+      inFlightCloudPayloadRef.current = null;
+
+      seedFromLegacyTimerState()
+        .then(() => getLocalStatByDate(today))
+        .then((localStat) => {
+          if (cancelled || !localStat || localStat.date !== today) return;
+          syncFromDbRef.current(
+            localStat.totalMs || 0,
+            localStat.laps || [],
+            localStat.tags || {}
+          );
+        })
+        .catch((err) => {
+          console.warn('[App] Failed to hydrate local stats:', err);
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!userId) {
+      activeCloudKeyRef.current = null;
+      cloudHydratedKeyRef.current = null;
+      lastSyncedCloudRef.current = null;
+      inFlightCloudPayloadRef.current = null;
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const controller = new AbortController();
+    const hydrationKey = `${userId}:${today}`;
+    activeCloudKeyRef.current = hydrationKey;
+    cloudHydratedKeyRef.current = null;
+    lastSyncedCloudRef.current = null;
+    inFlightCloudPayloadRef.current = null;
+
+    (async () => {
+      // 1. Hydrate local stats immediately before/independently of Convex query
+      let localStat = null;
+      try {
+        await seedFromLegacyTimerState();
+        localStat = await getLocalStatByDate(today);
+        if (cancelled) return;
+        if (localStat && localStat.date === today) {
+          syncFromDbRef.current(
+            localStat.totalMs || 0,
+            localStat.laps || [],
+            localStat.tags || {}
+          );
+        }
+      } catch (localErr) {
+        console.warn('[App] Failed to hydrate local stats before cloud sync:', localErr);
+      }
+
+      if (cancelled) return;
+
+      // 2. Fetch today's cloud stat via cancellable watchQuery with bounded timeout
+      try {
+        const todayStat = await queryConvexOnceWithTimeout(
+          convex,
+          api.stats.getTodayStat,
+          { date: today },
+          { timeoutMs: CLOUD_QUERY_TIMEOUT_MS, signal: controller.signal }
+        );
+        if (cancelled) return;
+
+        const cloudRecord = todayStat
+          ? {
+              date: today,
+              totalMs: todayStat.totalMs || 0,
+              laps: Array.isArray(todayStat.laps) ? [...todayStat.laps] : [],
+              tags: todayStat.tags && typeof todayStat.tags === 'object' ? { ...todayStat.tags } : {}
+            }
+          : null;
+
+        lastSyncedCloudRef.current = cloudRecord;
+
+        if (cloudRecord) {
+          syncFromDbRef.current(
+            cloudRecord.totalMs,
+            cloudRecord.laps,
+            cloudRecord.tags
+          );
+        }
+
+        const current = getCurrentTodayPayload() || {
+          date: today,
+          totalMs: 0,
+          laps: [],
+          tags: {}
+        };
+        const merged = mergeStatPayloads(
+          mergeStatPayloads(current, localStat && localStat.date === today ? localStat : null),
+          cloudRecord
+        );
+
+        if (merged.totalMs > 0 || merged.laps.length > 0) {
+          upsertLocalStat(merged).catch((err) => {
+            console.warn('[App] Failed to mirror today stat locally:', err);
+          });
+        }
+
+        cloudHydratedKeyRef.current = hydrationKey;
+
+        if (
+          (merged.totalMs > 0 || merged.laps.length > 0) &&
+          (!cloudRecord || !areStatsEqual(merged, cloudRecord))
+        ) {
+          inFlightCloudPayloadRef.current = merged;
+          try {
+            await withTimeout(
+              syncStats({
+                date: merged.date,
+                totalMs: merged.totalMs,
+                laps: merged.laps,
+                tags: merged.tags
+              }),
+              CLOUD_MUTATION_TIMEOUT_MS,
+              'syncDailyTotal'
+            );
+            if (!cancelled && activeCloudKeyRef.current === hydrationKey) {
+              lastSyncedCloudRef.current = {
+                date: merged.date,
+                totalMs: merged.totalMs,
+                laps: [...merged.laps],
+                tags: { ...merged.tags }
+              };
+              upsertCloudStatsCache(userId, merged, { overwriteExisting: true });
+            }
+          } catch (syncErr) {
+            console.error('Failed to sync initial stats to Convex:', syncErr);
+          } finally {
+            if (inFlightCloudPayloadRef.current === merged) {
+              inFlightCloudPayloadRef.current = null;
+            }
+          }
+        }
+      } catch (err) {
+        if (cancelled || err?.name === 'AbortError') return;
+        console.warn('[App] One-shot Convex today query failed; keeping local fallback:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [storageMode, userId, logicalDate, convex, getCurrentTodayPayload, syncStats]);
+
+  // Periodic local IndexedDB/localStorage save every 5 seconds while running (zero network cost)
+  useEffect(() => {
+    if (!isRunning) return;
+    const intervalId = setInterval(() => {
+      flushLocalNow();
+    }, 5000);
+    return () => clearInterval(intervalId);
+  }, [isRunning, flushLocalNow]);
+
+  // Periodic cloud sync every 5 minutes while running in cloud mode (local DB still saves every 5s)
+  useEffect(() => {
+    if (storageMode !== 'cloud' || !userId || !isRunning) return;
+    const intervalId = setInterval(() => {
+      flushCloudIfNeeded();
+    }, 300000);
+    return () => clearInterval(intervalId);
+  }, [storageMode, userId, isRunning, flushCloudIfNeeded]);
+
+  // Save immediately when timer pauses/stops
+  const lapCount = laps ? laps.length : 0;
+  useEffect(() => {
+    if (!isRunning && (dailyTotal > 0 || lapCount > 0)) {
+      flushLocalNow();
+      flushCloudIfNeeded();
+    }
+  }, [isRunning, dailyTotal, lapCount, flushLocalNow, flushCloudIfNeeded]);
+
+  // Save immediately when lap count changes
+  const prevLapCountRef = useRef(lapCount);
+  useEffect(() => {
+    if (lapCount === prevLapCountRef.current) return;
+    const increased = lapCount > prevLapCountRef.current;
+    prevLapCountRef.current = lapCount;
+    if (increased || lapCount > 0) {
+      flushLocalNow();
+      flushCloudIfNeeded();
+    }
+  }, [lapCount, flushLocalNow, flushCloudIfNeeded]);
+
+  // Flush on tab hide or page unload
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLocalNow();
+        flushCloudIfNeeded();
+      }
+    };
+    const handlePageHide = () => {
+      flushLocalNow();
+      flushCloudIfNeeded();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [flushLocalNow, flushCloudIfNeeded]);
+
+  const handleExportJson = async () => {
+    try {
+      const today = getLogicalDateStr();
+      await flushLocalNow();
+      const allStats = await getAllLocalStats();
+      const json = exportLocalStatsJson(allStats);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `focus10010-backup-${today}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setBackupNotice({
+        type: 'success',
+        text: `Exported ${allStats.length} day${allStats.length === 1 ? '' : 's'} to JSON backup.`
+      });
+    } catch (err) {
+      console.error('[App] Failed to export JSON backup:', err);
+      setBackupNotice({
+        type: 'error',
+        text: err?.message || 'Failed to export JSON backup.'
+      });
+    }
+  };
+
+  const handleImportJson = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const result = await importLocalStatsJson(text, { mode: 'merge' });
+      const today = getLogicalDateStr();
+      const todayStat = await getLocalStatByDate(today);
+      if (todayStat) {
+        syncFromDbRef.current(
+          todayStat.totalMs || 0,
+          todayStat.laps || [],
+          todayStat.tags || {}
+        );
+      }
+
+      if (storageMode === 'cloud' && userId && result.importedCount > 0) {
+        try {
+          const allStats = await getAllLocalStats();
+          for (let i = 0; i < allStats.length; i += 500) {
+            await withTimeout(
+              convex.mutation(api.stats.importStatsBatch, {
+                entries: allStats.slice(i, i + 500)
+              }),
+              CLOUD_MUTATION_TIMEOUT_MS,
+              'importStatsBatch'
+            );
+          }
+          if (todayStat) {
+            lastSyncedCloudRef.current = {
+              date: today,
+              totalMs: todayStat.totalMs || 0,
+              laps: [...(todayStat.laps || [])],
+              tags: { ...(todayStat.tags || {}) }
+            };
+          }
+          upsertCloudStatsCache(userId, allStats, { overwriteExisting: true });
+          setBackupNotice({
+            type: 'success',
+            text: `Imported ${result.importedCount} day${result.importedCount === 1 ? '' : 's'} (local + cloud).`
+          });
+        } catch (cloudErr) {
+          console.warn('[App] Cloud import sync failed after local restore:', cloudErr);
+          setBackupNotice({
+            type: 'success',
+            text: `Imported ${result.importedCount} day${result.importedCount === 1 ? '' : 's'} locally (cloud sync failed).`
+          });
+        }
+      } else {
+        setBackupNotice({
+          type: 'success',
+          text: `Imported ${result.importedCount} day${result.importedCount === 1 ? '' : 's'} (${result.totalCount} total).`
+        });
+      }
+    } catch (err) {
+      console.error('[App] Failed to import JSON backup:', err);
+      setBackupNotice({
+        type: 'error',
+        text: err?.message || 'Invalid JSON backup file.'
+      });
+    } finally {
+      e.target.value = '';
+    }
+  };
 
   useEffect(() => {
     const timerId = setInterval(() => {
       setCurrentTime(new Date());
+      const nextDate = getLogicalDateStr();
+      setLogicalDate((prev) => (prev === nextDate ? prev : nextDate));
     }, 1000);
     return () => clearInterval(timerId);
   }, []);
@@ -431,7 +964,7 @@ function App() {
           ) : (
             <>
               <DailyGoalRing dailyTotal={dailyTotal} formatTime={formatTime} />
-              <StreakBadge user={user} />
+              <StreakBadge user={user} dailyTotal={dailyTotal} storageMode={storageMode} />
             </>
           )}
         </div>
@@ -533,23 +1066,13 @@ function App() {
       <div className={`absolute bottom-4 right-4 md:bottom-6 md:right-6 z-50 flex flex-col items-end gap-2 transition-opacity duration-1000 ${focusMode && isRunning ? 'opacity-0 pointer-events-none [&>*]:pointer-events-none' : 'pointer-events-none [&>*]:pointer-events-auto'}`}>
         
         <div className="relative w-full">
-          {showStats && <StatsWidget user={user} onClose={() => setShowStats(false)} />}
+          {showStats && <StatsWidget user={user} storageMode={storageMode} dailyTotal={dailyTotal} laps={laps} tags={tags} onClose={() => setShowStats(false)} />}
         </div>
 
         {rightPanelOpen && (
           <div className="glass-panel rounded-[2rem] p-3 flex flex-col gap-3 shadow-2xl border border-white/20 animate-fade-in origin-bottom-right">
             
-            {user ? (
-              <div className="flex items-center justify-center p-2">
-                <UserButton afterSignOutUrl="/" />
-              </div>
-            ) : (
-              <SignInButton mode="modal">
-                <button className="text-on-surface-variant hover:bg-white/10 transition-all p-2 rounded-full flex items-center justify-center" title="Login with Clerk">
-                  <span className="material-symbols-outlined text-[20px]">login</span>
-                </button>
-              </SignInButton>
-            )}
+            <AuthButton />
 
             <NavLink to="/" className={({isActive}) => `${isActive ? 'bg-white/20 text-primary' : 'text-on-surface-variant hover:bg-white/10'} transition-all p-2 rounded-full flex items-center justify-center`} title="Home">
               <span className="material-symbols-outlined text-[20px]" style={{fontVariationSettings: mode === 'home' ? "'FILL' 1" : "'FILL' 0"}}>home</span>
@@ -727,6 +1250,92 @@ function App() {
                   </div>
                 </div>
 
+              </div>
+            </section>
+
+            <section>
+              <label className="block font-label-caps text-label-caps text-on-surface-variant mb-stack-sm ml-1">Database Storage</label>
+              <div className="bg-surface-container-high/30 rounded-2xl p-glass-padding border border-white/5 flex flex-col gap-4">
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStorageMode('local')}
+                    aria-pressed={storageMode === 'local'}
+                    className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border text-left transition-colors ${
+                      storageMode === 'local'
+                        ? 'bg-white/15 border-primary/50 text-primary'
+                        : 'bg-surface-container-highest/30 border-white/10 text-on-surface-variant hover:bg-white/10 hover:text-primary'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="material-symbols-outlined text-[20px]">computer</span>
+                      <span className="font-body-md text-body-md font-medium">Local (On This Computer)</span>
+                    </div>
+                    {storageMode === 'local' && (
+                      <span className="material-symbols-outlined text-[18px] text-primary">check_circle</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setStorageMode('cloud')}
+                    aria-pressed={storageMode === 'cloud'}
+                    className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border text-left transition-colors ${
+                      storageMode === 'cloud'
+                        ? 'bg-white/15 border-primary/50 text-primary'
+                        : 'bg-surface-container-highest/30 border-white/10 text-on-surface-variant hover:bg-white/10 hover:text-primary'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="material-symbols-outlined text-[20px]">cloud</span>
+                      <span className="font-body-md text-body-md font-medium">Cloud (Convex)</span>
+                    </div>
+                    {storageMode === 'cloud' && (
+                      <span className="material-symbols-outlined text-[18px] text-primary">check_circle</span>
+                    )}
+                  </button>
+                </div>
+
+                <p className="text-xs text-on-surface-variant leading-relaxed">
+                  {storageMode === 'local'
+                    ? 'Stats stay in this browser (IndexedDB + localStorage) with zero cloud usage.'
+                    : user
+                      ? 'Syncing daily focus stats with your signed-in Convex account.'
+                      : 'Sign in via the bottom-right menu to sync stats with Convex cloud.'}
+                </p>
+
+                <div className="pt-2 border-t border-white/5 flex flex-col gap-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={handleExportJson}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-primary text-xs font-medium border border-white/10 transition-colors"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">download</span>
+                      <span>Export JSON Backup</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => importFileInputRef.current?.click()}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-primary text-xs font-medium border border-white/10 transition-colors"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">upload</span>
+                      <span>Import JSON</span>
+                    </button>
+                  </div>
+                  <input
+                    ref={importFileInputRef}
+                    type="file"
+                    accept=".json,.jsonl,application/json"
+                    onChange={handleImportJson}
+                    className="hidden"
+                  />
+                  {backupNotice && (
+                    <p className={`text-xs ${backupNotice.type === 'error' ? 'text-error' : 'text-primary/90'}`}>
+                      {backupNotice.text}
+                    </p>
+                  )}
+                </div>
               </div>
             </section>
         </div>

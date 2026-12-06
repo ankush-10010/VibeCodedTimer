@@ -1,4 +1,5 @@
 import { DEFAULT_TAG } from './tags.js';
+import { upsertLocalStat } from './localStatsDb.js';
 
 export const SLEEP_THRESHOLD_MS = 20000; // 20 seconds: gaps larger than this indicate device sleep/suspend
 
@@ -113,6 +114,20 @@ export class FocusTimer {
                         }
                     }
                 } else {
+                    if (
+                        parsed.currentDate &&
+                        parsed.currentDate !== this.currentDate &&
+                        (parsed.dailyTotal > 0 || (parsed.laps && parsed.laps.length > 0))
+                    ) {
+                        upsertLocalStat({
+                            date: parsed.currentDate,
+                            totalMs: parsed.dailyTotal || 0,
+                            laps: parsed.laps || [],
+                            tags: parsed.tags || {}
+                        }).catch((err) => {
+                            console.warn('[FocusTimer] Failed to archive previous day stats on rollover:', err);
+                        });
+                    }
                     // It's a new day! Reset everything to 0 or defaults.
                     this.dailyTotal = 0;
                     this.laps = [];
@@ -307,6 +322,16 @@ export class FocusTimer {
     checkDate() {
         const today = getLogicalDateStr();
         if (this.currentDate !== today) {
+            if (this.dailyTotal > 0 || this.laps.length > 0) {
+                upsertLocalStat({
+                    date: this.currentDate,
+                    totalMs: this.dailyTotal,
+                    laps: [...this.laps],
+                    tags: { ...this.tags }
+                }).catch((err) => {
+                    console.warn('[FocusTimer] Failed to archive previous day stats on date rollover:', err);
+                });
+            }
             this.dailyTotal = 0;
             this.laps = [];
             this.tags = {};
@@ -454,7 +479,8 @@ export class FocusTimer {
             dailyTotal: this.dailyTotal,
             laps: this.laps,
             tags: this.tags,
-            currentTag: this.currentTag
+            currentTag: this.currentTag,
+            currentDate: this.currentDate
         };
     }
 

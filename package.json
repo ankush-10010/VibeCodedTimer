@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "npx convex deploy --yes && vite build",
+    "convex:local": "npx convex dev --dev-deployment local",
+    "build": "vite build",
+    "build:cloud": "npx convex deploy --yes && vite build",
     "lint": "eslint .",
     "preview": "vite preview"
   },

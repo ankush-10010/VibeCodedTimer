@@ -1,3 +1,101 @@
+export const STORAGE_MODE_KEY = 'flocus-storage-mode';
+export const STORAGE_MODES = Object.freeze({
+    LOCAL: 'local',
+    CLOUD: 'cloud'
+});
+
+const storageModeListeners = new Set();
+let storageEventBound = false;
+
+function getSafeLocalStorage() {
+    try {
+        return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+        return null;
+    }
+}
+
+function isValidStorageMode(mode) {
+    return mode === STORAGE_MODES.LOCAL || mode === STORAGE_MODES.CLOUD;
+}
+
+function notifyStorageModeListeners(mode) {
+    for (const listener of Array.from(storageModeListeners)) {
+        try {
+            listener(mode);
+        } catch (err) {
+            console.error('[Storage] Storage mode listener error:', err);
+        }
+    }
+}
+
+function handleWindowStorageEvent(event) {
+    if (event && event.key !== null && event.key !== STORAGE_MODE_KEY) return;
+    notifyStorageModeListeners(getStorageMode());
+}
+
+/**
+ * Reads the persisted storage mode ('local' | 'cloud'), defaulting to 'local' when unset or invalid.
+ */
+export function getStorageMode() {
+    const ls = getSafeLocalStorage();
+    if (!ls) return STORAGE_MODES.LOCAL;
+    try {
+        const value = ls.getItem(STORAGE_MODE_KEY);
+        return isValidStorageMode(value) ? value : STORAGE_MODES.LOCAL;
+    } catch {
+        return STORAGE_MODES.LOCAL;
+    }
+}
+
+/**
+ * Validates and persists storage mode ('local' | 'cloud'), then notifies subscribed listeners.
+ */
+export function setStorageMode(mode) {
+    if (!isValidStorageMode(mode)) {
+        throw new Error(`Invalid storage mode "${mode}". Expected "local" or "cloud".`);
+    }
+    const ls = getSafeLocalStorage();
+    if (ls) {
+        ls.setItem(STORAGE_MODE_KEY, mode);
+    }
+    notifyStorageModeListeners(mode);
+    return mode;
+}
+
+/**
+ * Subscribes to storage mode changes (in-tab updates and cross-tab storage events).
+ * Returns an unsubscribe function.
+ */
+export function subscribeStorageMode(cb) {
+    if (typeof cb !== 'function') {
+        return () => {};
+    }
+    storageModeListeners.add(cb);
+
+    if (
+        !storageEventBound &&
+        typeof window !== 'undefined' &&
+        typeof window.addEventListener === 'function'
+    ) {
+        window.addEventListener('storage', handleWindowStorageEvent);
+        storageEventBound = true;
+    }
+
+    return () => {
+        storageModeListeners.delete(cb);
+        if (
+            storageModeListeners.size === 0 &&
+            storageEventBound &&
+            typeof window !== 'undefined' &&
+            typeof window.removeEventListener === 'function'
+        ) {
+            window.removeEventListener('storage', handleWindowStorageEvent);
+            storageEventBound = false;
+        }
+    };
+}
+
 /**
  * A generic Storage interface so we can easily swap between LocalStorage and Firebase.
  */
@@ -37,6 +135,18 @@ class StorageService {
 
     async saveStats(stats) {
         return this.provider.set('stats', stats);
+    }
+
+    getStorageMode() {
+        return getStorageMode();
+    }
+
+    setStorageMode(mode) {
+        return setStorageMode(mode);
+    }
+
+    subscribeStorageMode(cb) {
+        return subscribeStorageMode(cb);
     }
 }
 
