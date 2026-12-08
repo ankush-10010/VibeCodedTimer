@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "convex:local": "npx convex dev --dev-deployment local",
-    "build": "vite build",
+    "build": "npx convex deploy --yes && vite build",
     "build:cloud": "npx convex deploy --yes && vite build",
     "lint": "eslint .",
     "preview": "vite preview"

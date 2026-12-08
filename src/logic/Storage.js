@@ -35,16 +35,16 @@ function handleWindowStorageEvent(event) {
 }
 
 /**
- * Reads the persisted storage mode ('local' | 'cloud'), defaulting to 'local' when unset or invalid.
+ * Reads the persisted storage mode ('local' | 'cloud'), defaulting to 'cloud' when unset or invalid.
  */
 export function getStorageMode() {
     const ls = getSafeLocalStorage();
-    if (!ls) return STORAGE_MODES.LOCAL;
+    if (!ls) return STORAGE_MODES.CLOUD;
     try {
         const value = ls.getItem(STORAGE_MODE_KEY);
-        return isValidStorageMode(value) ? value : STORAGE_MODES.LOCAL;
+        return isValidStorageMode(value) ? value : STORAGE_MODES.CLOUD;
     } catch {
-        return STORAGE_MODES.LOCAL;
+        return STORAGE_MODES.CLOUD;
     }
 }
 
