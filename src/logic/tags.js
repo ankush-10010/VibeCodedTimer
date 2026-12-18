@@ -15,5 +15,7 @@ export const TAG_COLORS = {
     Academics: '#6cf7f7',
     DSA: '#FF6496',
     Code: '#649BFF',
-    Rest: '#c8c6c5'
+    Rest: '#c8c6c5',
+    'System Design': '#B28DFF',
+    Books: '#7CFF8B'
 };
