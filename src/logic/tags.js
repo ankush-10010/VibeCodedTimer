@@ -3,7 +3,8 @@ export const TAGS = [
     'Academics',
     'DSA',
     'Code',
-    'Rest'
+    'Rest',
+    'System Design'
 ];
 
 export const DEFAULT_TAG = TAGS[0];
